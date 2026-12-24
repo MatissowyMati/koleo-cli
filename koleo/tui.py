@@ -24,11 +24,14 @@ import os
 import queue
 import threading
 import time
+import webbrowser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .api import (
+    ApiError,
     KoleoClient,
     arrival_day_label,
+    card_payment_url,
     describe_seat,
     estimate_fare,
     fmt_date_pl,
@@ -988,7 +991,12 @@ class KoleoTUI:
         balance = wallet.get("wallet_balance") if wallet else None
         self.put(y, 4, f"Konto KOLEO: {fmt_price(balance)}" if balance is not None else "Konto KOLEO: dane niedostępne", cp(C.DIM))
         y += 1
-        self.button(y, 4, "Zapłać kontem KOLEO", "submit_wallet", selected=(self.pay_focus == 4), disabled=self.pay_polling or not self._wallet_available())
+        nx = self.button(y, 4, "Zapłać kontem KOLEO", "submit_wallet", selected=(self.pay_focus == 4), disabled=self.pay_polling or not self._wallet_available())
+        if nx + 22 < self.w:
+            self.button(y, nx + 2, "Karta w przeglądarce", "open_card_payment", selected=(self.pay_focus == 5), disabled=self.pay_polling or not self._card_available())
+        else:
+            y += 1
+            self.button(y, 4, "Karta w przeglądarce", "open_card_payment", selected=(self.pay_focus == 5), disabled=self.pay_polling or not self._card_available())
 
     # ── Screen: Orders ─────────────────────────────────────────────────────
 
@@ -1261,7 +1269,7 @@ class KoleoTUI:
                 if y >= self.h - 5:
                     break
                 foc = self.wallet_focus == idx
-                line = f"{trunc(o.get('name', '—'), name_w):<{name_w}}  {fmt_price(o.get('price')):>9}  [Zapłać BLIK]"
+                line = f"{trunc(o.get('name', '—'), name_w):<{name_w}}  {fmt_price(o.get('price')):>9}  [Zapłać]"
                 self.put(y, 6, line, cp(C.ROW_SEL if foc else C.WARN, curses.A_BOLD if foc else 0))
                 self.add_zone(y, 6, min(self.w - 3, 76), "open_pay_for_order", o)
                 y += 1
@@ -1272,19 +1280,19 @@ class KoleoTUI:
 
         # 2) Saved payment methods
         if y < self.h - 3:
-            self.put(y, 4, "Zapisane metody płatności:", cp(C.ACCENT, curses.A_BOLD))
+            self.put(y, 4, "Dostępne metody kartowe:", cp(C.ACCENT, curses.A_BOLD))
             y += 1
             if not self.payment_methods:
-                msg = "Ładowanie…" if self.busy_count else "BLIK (podawany przy płatności) · brak zapisanych kart."
+                msg = "Ładowanie…" if self.busy_count else "Brak dostępnej metody kartowej."
                 self.put(y, 6, msg, cp(C.DIM))
             else:
                 for m in self.payment_methods:
                     if y >= self.h - 3:
                         break
-                    kind = "karta" if m.get("is_card") else "portfel/inne"
+                    kind = "karta"
                     self.put(y, 6, f"• {m.get('name', '—')}  [{kind}]")
                     y += 1
-        self.put(self.h - 3, 2, "Enter/klik = opłać wybraną rezerwację BLIKiem · [r] Odśwież", cp(C.DIM, curses.A_DIM))
+        self.put(self.h - 3, 2, "Enter/klik = otwórz płatność · [r] Odśwież", cp(C.DIM, curses.A_DIM))
 
     # ── Screen: Account / Login ────────────────────────────────────────────
 
@@ -1634,6 +1642,27 @@ class KoleoTUI:
             self.set_status(f"Nie udało się sprawdzić ceny: {exc}", "err")
         self.run_bg("Sprawdzam aktualną cenę…", _fetch_fresh, _verified, on_err=_failed)
 
+    def _card_available(self) -> bool:
+        info = self.pay_info or {}
+        order_id = info.get("order_id") or info.get("reservation_id") or info.get("id")
+        method = next((m for m in info.get("payment_methods", []) if m.get("payment_method_type") == "card"), None)
+        return bool(order_id and method and method.get("is_active") and info.get("can_be_paid") is not False
+                    and str(info.get("status", "")).lower() not in ("paid", "failed", "cancelled", "expired"))
+
+    def open_card_payment(self) -> None:
+        if not self._card_available() or self.pay_polling:
+            self.set_status("Płatność kartą jest niedostępna dla tego zamówienia.", "warn")
+            return
+        info = self.pay_info
+        try:
+            url = card_payment_url(info.get("order_id") or info.get("reservation_id") or info.get("id"))
+            if webbrowser.open(url):
+                self.set_status("Wybierz kartę na stronie KOLEO i sprawdź status po płatności.", "info")
+            else:
+                self.set_status(f"Otwórz: {url}", "warn")
+        except (ValueError, webbrowser.Error) as exc:
+            self.set_status(f"Nie można otworzyć płatności kartą: {exc}", "err")
+
     def _wallet_method(self) -> Dict[str, Any]:
         return next((m for m in (self.pay_info or {}).get("payment_methods", []) if m.get("payment_method_type") == "koleowallet"), {})
 
@@ -1720,7 +1749,17 @@ class KoleoTUI:
             st = data.get("status", "?")
             self.set_status(f"Status płatności: {st}", "ok" if st == "paid" else "info")
 
-        self.run_bg("Sprawdzam…", lambda: self.client.payment_status(self.pay_id), _done)
+        def _fetch() -> Dict[str, Any]:
+            status = self.client.payment_status(self.pay_id)
+            order_id = self.pay_info.get("order_id") or self.pay_info.get("reservation_id") or self.pay_info.get("id")
+            if order_id:
+                try:
+                    preview = self.client.payment_order(self.pay_id, order_id)
+                    return {**preview, **status}
+                except (ApiError, ValueError):
+                    pass
+            return status
+        self.run_bg("Sprawdzam…", _fetch, _done)
 
     def reload_orders(self) -> None:
         if not self.client.token:
@@ -1919,6 +1958,8 @@ class KoleoTUI:
                 self.submit_blik()
             elif act == "submit_wallet":
                 self.submit_wallet()
+            elif act == "open_card_payment":
+                self.open_card_payment()
             elif act == "refresh_payment":
                 self.refresh_payment()
             elif act == "reload_orders":
@@ -1930,7 +1971,7 @@ class KoleoTUI:
                 self.download_pdf(p)
             elif act == "open_pay_for_order":
                 self.pay_id = str(p.get("payment_id"))
-                self.pay_info = {"status": p.get("status", "unpaid"), "sum": p.get("price")}
+                self.pay_info = {"status": p.get("status", "unpaid"), "sum": p.get("price"), "order_id": p.get("order_id") or p.get("id") or p.get("reservation_id")}
                 self.pay_blik_field.value = ""
                 self.pay_focus = 0
                 self.screen = "pay"
@@ -2231,9 +2272,9 @@ class KoleoTUI:
 
         elif self.screen == "pay":
             if key_int == curses.KEY_DOWN or is_tab:
-                self.pay_focus = (self.pay_focus + 1) % 5
+                self.pay_focus = (self.pay_focus + 1) % 6
             elif key_int == curses.KEY_UP or is_btab:
-                self.pay_focus = (self.pay_focus - 1) % 5
+                self.pay_focus = (self.pay_focus - 1) % 6
             elif is_enter:
                 if str((self.pay_info or {}).get("status", "")).lower() == "paid":
                     self.switch_screen("orders")
@@ -2247,6 +2288,8 @@ class KoleoTUI:
                     self.switch_screen("orders")
                 elif self.pay_focus == 4:
                     self.submit_wallet()
+                elif self.pay_focus == 5:
+                    self.open_card_payment()
 
         elif self.screen == "orders":
             if not self.client.token:
@@ -2272,7 +2315,7 @@ class KoleoTUI:
                 act = acts[self.order_detail_focus % len(acts)]
                 if act == "pay":
                     self.pay_id = str(self.order_detail.get("payment_id"))
-                    self.pay_info = {"status": self.order_detail.get("status", "unpaid"), "sum": self.order_detail.get("price")}
+                    self.pay_info = {"status": self.order_detail.get("status", "unpaid"), "sum": self.order_detail.get("price"), "order_id": self.order_detail.get("order_id") or self.order_detail.get("id") or self.order_detail.get("reservation_id")}
                     self.pay_blik_field.value = ""
                     self.pay_focus = 0
                     self.screen = "pay"
@@ -2366,7 +2409,7 @@ class KoleoTUI:
             elif is_enter and unpaid:
                 o = unpaid[self.wallet_focus % len(unpaid)]
                 self.pay_id = str(o.get("payment_id"))
-                self.pay_info = {"status": o.get("status", "unpaid"), "sum": o.get("price")}
+                self.pay_info = {"status": o.get("status", "unpaid"), "sum": o.get("price"), "order_id": o.get("order_id") or o.get("id") or o.get("reservation_id")}
                 self.pay_blik_field.value = ""
                 self.pay_focus = 0
                 self.screen = "pay"

@@ -19,7 +19,7 @@ import sys
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
-from .api import ApiError, KoleoClient, arrival_day_offset, describe_seat, estimate_fare, fmt_dt, fmt_dur, fmt_price, train_summary
+from .api import ApiError, KoleoClient, arrival_day_offset, card_payment_url, describe_seat, estimate_fare, filter_payment_methods, fmt_dt, fmt_dur, fmt_price, train_summary
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "koleo-mcp"
@@ -173,7 +173,7 @@ TOOLS: List[Dict[str, Any]] = [
     ),
     _tool(
         "koleo_payment_options",
-        "Get a reservation's current price, payment methods, fees, deadlines and wallet balance. Ask the traveler to choose and approve a method before paying.",
+        "Get a reservation’s current price, fees, deadlines and available BLIK, card and KOLEO wallet methods. Ask the traveler to choose and approve a method before paying.",
         {"payment_id": {"type": ["string", "integer"]}, "order_id": {"type": ["string", "integer"], "description": "Order/reservation ID returned by koleo_reserve."}},
         required=["payment_id", "order_id"],
     ),
@@ -181,6 +181,12 @@ TOOLS: List[Dict[str, Any]] = [
         "koleo_pay_wallet",
         "Pay a reservation using KOLEO wallet funds. This spends money: use only after the traveler explicitly approves this payment, its amount and method. Check koleo_payment_options first and payment status afterward.",
         {"payment_id": {"type": ["string", "integer"]}}, required=["payment_id"],
+    ),
+    _tool(
+        "koleo_card_payment_link",
+        "Return the Koleo order-summary link for the traveler to enter card details and complete payment in their browser. This does not start or confirm payment. Never collect card details in chat.",
+        {"order_id": {"type": ["string", "integer"], "description": "Order/reservation ID returned by koleo_reserve."}},
+        required=["order_id"],
     ),
     _tool(
         "koleo_payment_status",
@@ -230,7 +236,7 @@ TOOLS: List[Dict[str, Any]] = [
         required=["passenger_id"],
     ),
     _tool("koleo_discounts", "List available passenger discounts (requires login)."),
-    _tool("koleo_payment_methods", "List saved payment methods / wallet options (requires login)."),
+    _tool("koleo_payment_methods", "List the available card provider entries from Koleo (requires login); use koleo_payment_options for a reservation’s supported methods."),
 ]
 
 
@@ -396,7 +402,7 @@ def _quote(client: KoleoClient, args: Dict[str, Any]) -> Dict[str, Any]:
     return {"uuid": uuid, "connection_id": cid, "tariff_ids": tariffs, **estimate}
 
 
-def dispatch_tool(name: str, args: Dict[str, Any]) -> Any:
+def _dispatch_tool(name: str, args: Dict[str, Any]) -> Any:
     client = KoleoClient()
 
     if name == "koleo_status":
@@ -488,6 +494,10 @@ def dispatch_tool(name: str, args: Dict[str, Any]) -> Any:
         result = client.pay_wallet(args["payment_id"])
         return {"wallet_response": result, "note": "Payment was initiated; check koleo_payment_status for confirmation."}
 
+    if name == "koleo_card_payment_link":
+        return {"url": card_payment_url(args["order_id"]), "payment_started": False,
+                "instructions": "Open the order in Koleo, sign in if necessary, select card, and complete payment there. Then check payment status."}
+
     if name == "koleo_payment_status":
         return client.payment_status(args["payment_id"])
 
@@ -526,6 +536,10 @@ def dispatch_tool(name: str, args: Dict[str, Any]) -> Any:
         return {"payment_methods": client.payment_methods()}
 
     raise KeyError(f"Unknown tool: {name}")
+
+
+def dispatch_tool(name: str, args: Dict[str, Any]) -> Any:
+    return filter_payment_methods(_dispatch_tool(name, args))
 
 
 # ---------------------------------------------------------------------------

@@ -35,7 +35,7 @@ Requires only the Python standard library (`urllib`, `curses`, `json`, `threadin
 
 - **Auth:** `koleo_status`, `koleo_login`, `koleo_logout`
 - **Search:** `koleo_stations`, `koleo_search`, `koleo_price`, `koleo_tariffs`, `koleo_travel_options`, `koleo_quote`, `koleo_seat_types`, `koleo_seats`, `koleo_seat_map`
-- **Booking & payment:** `koleo_reserve`, `koleo_payment_options`, `koleo_pay` (BLIK), `koleo_pay_wallet`, `koleo_payment_status`
+- **Booking & payment:** `koleo_reserve`, `koleo_payment_options`, `koleo_pay` (BLIK), `koleo_pay_wallet`, `koleo_card_payment_link`, `koleo_payment_status`
 - **Orders & Tickets:** `koleo_orders`, `koleo_order`, `koleo_ticket_pdf`
 - **Account:** `koleo_passengers`, `koleo_add_passenger`, `koleo_select_passenger`, `koleo_deselect_passenger`, `koleo_discounts`, `koleo_payment_methods`
 
@@ -94,9 +94,9 @@ The displayed search price is a base price. Place types and extras may change th
 
 ## Payment workflow
 
-In the TUI, the reservation screen estimates the total from the base fare, selected place type and available extras. It refreshes those prices before submitting; if the total changes, review the new amount and confirm again. The reservation response is the authoritative price. On the payment screen, choose BLIK or, when offered and funded, the KOLEO wallet.
+In the TUI, the reservation screen estimates the total from the base fare, selected place type and available extras. It refreshes those prices before submitting; if the total changes, review the new amount and confirm again. The reservation response is the authoritative price. On the payment screen, choose BLIK, the KOLEO wallet when offered and funded, or card. Card opens Koleo’s order summary in a browser for the traveler to complete payment.
 
-For MCP, inspect the `price`, expiry and `payment_methods` returned by `koleo_reserve`, or call `koleo_payment_options` with the payment ID and order/reservation ID. After the traveler explicitly approves the amount and method, use `koleo_pay_wallet` for the KOLEO wallet or `koleo_pay` with the BLIK code supplied by the traveler. The traveler confirms BLIK in their bank app. Check `koleo_payment_status` for confirmation and check status before retrying an uncertain payment. Other methods may appear in Koleo's response, but this client does not initiate them. The wallet request shape comes from Koleo's captured frontend; wallet and BLIK payments have not been verified with a live transaction.
+For MCP, inspect the `price`, expiry and `payment_methods` returned by `koleo_reserve`, or call `koleo_payment_options` with the payment ID and order/reservation ID. After the traveler explicitly approves the amount and method, use `koleo_pay_wallet` for the KOLEO wallet or `koleo_pay` with the BLIK code supplied by the traveler. The traveler confirms BLIK in their bank app. Check `koleo_payment_status` for confirmation and check status before retrying an uncertain payment. For card payment, `koleo_card_payment_link` provides the order summary URL; the traveler enters card details and completes payment on Koleo’s website. The MCP and TUI expose only BLIK, card and KOLEO wallet; Koleo’s website may show additional methods. The wallet request shape comes from Koleo's captured frontend; wallet and BLIK payments have not been verified with a live transaction.
 
 ## Tests
 

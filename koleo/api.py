@@ -268,6 +268,33 @@ def normalize_date_input(date_str: Optional[str]) -> str:
     return parse_date_to_iso(s)
 
 
+SUPPORTED_PAYMENT_TYPES = frozenset(("blik", "card", "koleowallet"))
+
+
+def filter_payment_methods(value: Any) -> Any:
+    """Keep only the payment types supported by this client in API responses."""
+    if isinstance(value, list):
+        return [filter_payment_methods(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if key == "payment_methods" and isinstance(item, list):
+            result[key] = [filter_payment_methods(method) for method in item if isinstance(method, dict)
+                           and (method.get("payment_method_type") in SUPPORTED_PAYMENT_TYPES
+                                or ("payment_method_type" not in method and method.get("is_card") is True))]
+        else:
+            result[key] = filter_payment_methods(item)
+    return result
+
+
+def card_payment_url(order_id: Union[str, int]) -> str:
+    """Return Koleo's order summary for the traveler to complete card payment."""
+    if not str(order_id).isdigit() or int(order_id) < 1:
+        raise ValueError("Identyfikator zamówienia musi być dodatnią liczbą.")
+    return f"https://koleo.pl/summary/{order_id}"
+
+
 def describe_seat(seat: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize only explicitly supplied seat attributes; unknown values remain null."""
     availability = seat.get("availability") or {}
@@ -880,7 +907,5 @@ class KoleoClient:
         """List available payment methods / wallet entries."""
         self.require_auth()
         res = self._request("GET", "payment_methods", auth=True)
-        if isinstance(res, dict):
-            items = res.get("payment_methods")
-            return items if isinstance(items, list) else []
-        return res if isinstance(res, list) else []
+        items = res.get("payment_methods") if isinstance(res, dict) else res
+        return filter_payment_methods({"payment_methods": items if isinstance(items, list) else []})["payment_methods"]
