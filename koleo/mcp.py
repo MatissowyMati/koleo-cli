@@ -43,15 +43,17 @@ def _tool(name: str, description: str, properties: Optional[Dict[str, Any]] = No
 TOOLS: List[Dict[str, Any]] = [
     _tool(
         "koleo_status",
-        "Check whether the Koleo account is logged in and optionally verify the saved token against the API.",
+        "Check whether the Koleo account is logged in (auto-refreshing or logging in from KOLEO_TOKEN, KOLEO_USER/KOLEO_PASS, or macOS Keychain if available) and optionally verify the token against the API.",
         {"verify": {"type": "boolean", "description": "Call /passengers to verify token validity (default: true)."}},
     ),
     _tool(
         "koleo_login",
-        "Authenticate with koleo.pl and save the OAuth token to ~/.koleo-cli-token.json. Falls back to KOLEO_USER and KOLEO_PASS environment variables if omitted.",
+        "Authenticate with koleo.pl (supports 2FA) and save the OAuth session to ~/.koleo-cli-token.json (plus macOS Keychain when remember=true). Falls back to KOLEO_USER and KOLEO_PASS environment variables if omitted.",
         {
             "email": {"type": "string", "description": "Koleo account email (optional if KOLEO_USER is set)."},
             "password": {"type": "string", "description": "Koleo account password (optional if KOLEO_PASS is set)."},
+            "otp_code": {"type": "string", "description": "Optional 2FA / one-time verification code."},
+            "remember": {"type": "boolean", "description": "Save credentials in macOS Keychain so future MCP sessions stay logged in automatically (default: true)."},
         },
     ),
     _tool("koleo_logout", "Clear the saved Koleo OAuth token from disk."),
@@ -415,7 +417,12 @@ def _dispatch_tool(name: str, args: Dict[str, Any]) -> Any:
             raise ValueError(
                 "Missing credentials. Provide 'email' and 'password' or set KOLEO_USER and KOLEO_PASS environment variables."
             )
-        return client.login(email, password)
+        return client.login(
+            email,
+            password,
+            otp_code=args.get("otp_code"),
+            remember=bool(args.get("remember", True)),
+        )
 
     if name == "koleo_logout":
         return client.logout()
@@ -620,6 +627,12 @@ def handle_message(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
     if method == "initialize":
+        # Proactively ensure this MCP session is logged in via saved token,
+        # refresh_token, env credentials, or macOS Keychain.
+        try:
+            KoleoClient().ensure_auth()
+        except Exception:
+            pass
         # Offer the version this server implements when the client requests another.
         return _rpc_ok(msg_id, {
             "protocolVersion": PROTOCOL_VERSION,

@@ -11,6 +11,8 @@ import datetime
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -68,17 +70,96 @@ def load_token() -> Optional[str]:
         return None
 
 
-def save_token(token: str, email: Optional[str] = None) -> None:
-    """Persist the OAuth access token to disk with restrictive permissions."""
-    payload: Dict[str, Any] = {"token": token}
-    if email:
-        payload["email"] = email
+def save_token(
+    token: str,
+    email: Optional[str] = None,
+    refresh_token: Optional[str] = None,
+    expires_at: Optional[float] = None,
+) -> None:
+    """Persist the OAuth access token and session metadata with restrictive permissions."""
+    existing = load_token_meta()
+    payload: Dict[str, Any] = {"token": token, "updated_at": int(time.time())}
+    eff_email = email or existing.get("email")
+    if eff_email:
+        payload["email"] = eff_email
+    eff_refresh = refresh_token if refresh_token is not None else existing.get("refresh_token")
+    if eff_refresh:
+        payload["refresh_token"] = eff_refresh
+    eff_exp = expires_at if expires_at is not None else existing.get("expires_at")
+    if eff_exp is not None:
+        payload["expires_at"] = eff_exp
     with open(TOKEN_FILE, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
     try:
         os.chmod(TOKEN_FILE, 0o600)
     except OSError:
         pass
+
+
+KEYCHAIN_SERVICE = "koleo-cli"
+KEYCHAIN_ACCOUNT = "default"
+
+
+def _keychain_supported() -> bool:
+    return sys.platform == "darwin" and os.path.exists("/usr/bin/security")
+
+
+def save_keychain_credentials(email: str, password: str) -> bool:
+    """Store Koleo credentials in macOS Keychain without exposing password in argv."""
+    if not _keychain_supported() or not email or not password:
+        return False
+    secret = json.dumps({"email": email, "password": password})
+    cmd = f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {json.dumps(secret)}\n"
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=cmd,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def load_keychain_credentials() -> Optional[Tuple[str, str]]:
+    """Retrieve stored Koleo credentials from macOS Keychain."""
+    if not _keychain_supported():
+        return None
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        data = json.loads(proc.stdout.strip())
+        email = data.get("email")
+        password = data.get("password")
+        if isinstance(email, str) and isinstance(password, str) and email and password:
+            return email, password
+    except Exception:
+        pass
+    return None
+
+
+def clear_keychain_credentials() -> bool:
+    """Remove stored Koleo credentials from macOS Keychain."""
+    if not _keychain_supported():
+        return False
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 def load_token_meta() -> Dict[str, Any]:
@@ -366,8 +447,19 @@ class KoleoClient:
     """High-level client for the reverse-engineered Koleo v2 API."""
 
     def __init__(self, token: Optional[str] = None, timeout: int = DEFAULT_TIMEOUT):
-        self.token = token if token is not None else load_token()
         self.timeout = timeout
+        self._retrying_auth = False
+        if token is not None:
+            self.token: Optional[str] = token
+            self.auth_source: Optional[str] = "explicit" if token else None
+        else:
+            env_token = (os.environ.get("KOLEO_TOKEN") or "").strip()
+            if env_token:
+                self.token = env_token
+                self.auth_source = "env_token"
+            else:
+                self.token = load_token()
+                self.auth_source = "token_file" if self.token else None
 
     def _request(
         self,
@@ -397,6 +489,13 @@ class KoleoClient:
                 text = body.decode("utf-8")
                 return json.loads(text) if text else {}
         except urllib.error.HTTPError as exc:
+            if auth and exc.code == 401 and not self._retrying_auth:
+                self._retrying_auth = True
+                try:
+                    if self._try_refresh_or_relogin():
+                        return self._request(method, path, payload=payload, params=params, auth=auth, raw=raw)
+                finally:
+                    self._retrying_auth = False
             body_text = ""
             try:
                 body_text = exc.read().decode("utf-8", errors="replace")
@@ -431,47 +530,162 @@ class KoleoClient:
         detail = str(detail)[:280]
         return f"HTTP {status}: {detail}" if detail else f"HTTP {status}"
 
-    def require_auth(self) -> None:
+    def _token_expired(self, leeway_sec: int = 60) -> bool:
         if not self.token:
+            return True
+        if self.auth_source in ("explicit", "env_token"):
+            return False
+        meta = load_token_meta()
+        exp = meta.get("expires_at")
+        if isinstance(exp, (int, float)):
+            return time.time() >= (float(exp) - leeway_sec)
+        return False
+
+    def _store_oauth_response(self, res: Dict[str, Any], email: Optional[str] = None) -> str:
+        token = res.get("access_token") or res.get("token")
+        if not token:
+            raise ApiError("Brak access_token w odpowiedzi logowania.", body=json.dumps(res, ensure_ascii=False))
+        refresh = res.get("refresh_token")
+        expires_in = res.get("expires_in")
+        created_at = res.get("created_at")
+        expires_at: Optional[float] = None
+        if isinstance(expires_in, (int, float)):
+            base = float(created_at) if isinstance(created_at, (int, float)) else time.time()
+            expires_at = base + float(expires_in)
+        self.token = token
+        save_token(token, email=email, refresh_token=refresh, expires_at=expires_at)
+        return token
+
+    def refresh_access_token(self) -> bool:
+        """Refresh the OAuth access token using the saved refresh_token."""
+        meta = load_token_meta()
+        rt = meta.get("refresh_token")
+        if not rt or not isinstance(rt, str):
+            return False
+        try:
+            res = self._request(
+                "POST",
+                "oauth/token",
+                payload={
+                    "grant_type": "refresh_token",
+                    "client_id": CLIENT_ID,
+                    "refresh_token": rt,
+                },
+                auth=False,
+            )
+            self._store_oauth_response(res, email=meta.get("email"))
+            self.auth_source = "refresh_token"
+            return True
+        except Exception:
+            return False
+
+    def _try_refresh_or_relogin(self) -> bool:
+        """Try refresh_token, then KOLEO_USER/KOLEO_PASS, then macOS Keychain."""
+        if self.auth_source == "explicit":
+            return False
+        if self.refresh_access_token():
+            return True
+        env_user = (os.environ.get("KOLEO_USER") or "").strip()
+        env_pass = os.environ.get("KOLEO_PASS") or ""
+        if env_user and env_pass:
+            try:
+                self.login(env_user, env_pass, remember=False)
+                self.auth_source = "env_credentials"
+                return True
+            except Exception:
+                pass
+        kc_creds = load_keychain_credentials()
+        if kc_creds:
+            try:
+                self.login(kc_creds[0], kc_creds[1], remember=False)
+                self.auth_source = "keychain"
+                return True
+            except Exception:
+                pass
+        return False
+
+    def ensure_auth(self) -> bool:
+        """Ensure an active, non-expired token is loaded via refresh, env, or Keychain."""
+        if self.token and not self._token_expired():
+            return True
+        return self._try_refresh_or_relogin()
+
+    def require_auth(self) -> None:
+        if not self.ensure_auth():
             raise ApiError("Wymagane zalogowanie. Zaloguj się najpierw.", status=401)
 
     # ── Auth & session ────────────────────────────────────────────────────
 
-    def login(self, email: str, password: str) -> Dict[str, Any]:
-        """Authenticate using OAuth password_with_2fa and persist token."""
+    def login(
+        self,
+        email: str,
+        password: str,
+        otp_code: Optional[str] = None,
+        remember: bool = False,
+    ) -> Dict[str, Any]:
+        """Authenticate using OAuth password_with_2fa and persist session."""
         email = (email or "").strip()
         if not email or not password:
             raise ValueError("Email i hasło są wymagane.")
-        res = self._request(
-            "POST",
-            "oauth/token",
-            payload={
-                "grant_type": "password_with_2fa",
-                "client_id": CLIENT_ID,
-                "username": email,
-                "password": password,
-            },
-            auth=False,
-        )
-        token = res.get("access_token") or res.get("token")
-        if not token:
-            raise ApiError("Brak access_token w odpowiedzi logowania.", body=json.dumps(res, ensure_ascii=False))
-        self.token = token
-        save_token(token, email=email)
-        return {"logged_in": True, "email": email, "token_file": TOKEN_FILE}
+        payload: Dict[str, Any] = {
+            "grant_type": "password_with_2fa",
+            "client_id": CLIENT_ID,
+            "username": email,
+            "password": password,
+        }
+        otp = (otp_code or "").strip()
+        if otp:
+            payload["otp_code"] = otp
+        try:
+            res = self._request("POST", "oauth/token", payload=payload, auth=False)
+        except ApiError as exc:
+            body_low = (exc.body or str(exc)).lower()
+            if any(k in body_low for k in ("2fa", "otp", "two_factor", "verification_code")):
+                raise ApiError(
+                    "Wymagany kod 2FA (jednorazowy). Wpisz kod z aplikacji lub e-maila i zaloguj ponownie.",
+                    status=exc.status,
+                    body=exc.body,
+                )
+            if exc.status in (400, 401) and "invalid_grant" in body_low:
+                raise ApiError("Nieprawidłowy email lub hasło.", status=exc.status, body=exc.body)
+            raise
+        self._store_oauth_response(res, email=email)
+        self.auth_source = "login"
+        remembered = save_keychain_credentials(email, password) if remember else False
+        meta = load_token_meta()
+        return {
+            "logged_in": True,
+            "email": email,
+            "expires_at": meta.get("expires_at"),
+            "has_refresh_token": bool(meta.get("refresh_token")),
+            "remembered_in_keychain": remembered,
+            "token_file": TOKEN_FILE,
+        }
 
-    def logout(self) -> Dict[str, Any]:
-        """Clear in-memory and on-disk token."""
+    def logout(self, clear_saved_credentials: bool = True) -> Dict[str, Any]:
+        """Clear in-memory token, token file, and optionally Keychain credentials."""
         self.token = None
+        self.auth_source = None
         removed = clear_token()
-        return {"logged_out": True, "token_removed": removed}
+        kc_removed = clear_keychain_credentials() if clear_saved_credentials else False
+        return {
+            "logged_out": True,
+            "token_removed": removed,
+            "keychain_removed": kc_removed,
+        }
 
     def status(self, verify: bool = True) -> Dict[str, Any]:
-        """Return session status, optionally verifying token against /passengers."""
+        """Return session status, auto-logging in if credentials/refresh are available."""
+        self.ensure_auth()
         meta = load_token_meta()
         info: Dict[str, Any] = {
             "logged_in": bool(self.token),
-            "email": meta.get("email"),
+            "email": meta.get("email") or (os.environ.get("KOLEO_USER") or None),
+            "auth_source": self.auth_source,
+            "expires_at": meta.get("expires_at"),
+            "has_refresh_token": bool(meta.get("refresh_token")),
+            "has_env_credentials": bool((os.environ.get("KOLEO_USER") or "").strip() and os.environ.get("KOLEO_PASS")),
+            "has_keychain_credentials": bool(load_keychain_credentials()),
             "token_file": TOKEN_FILE,
         }
         if not self.token:

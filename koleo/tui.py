@@ -300,7 +300,9 @@ class KoleoTUI:
         self.login_fields = [
             Field("email", "Email", meta.get("email") or ""),
             Field("password", "Hasło", "", secret=True),
+            Field("otp", "Kod 2FA (opcj.)", "", max_len=16),
         ]
+        self.login_remember = True
         self.login_focus = 0
         self.account_status: Optional[Dict[str, Any]] = None
 
@@ -1304,11 +1306,19 @@ class KoleoTUI:
             meta = load_token_meta()
             self.put(y, 4, "Status:  Zalogowany", cp(C.OK, curses.A_BOLD))
             y += 1
-            if meta.get("email"):
-                self.put(y, 4, f"Email:   {meta['email']}")
+            email = meta.get("email") or (self.account_status or {}).get("email")
+            if email:
+                self.put(y, 4, f"Email:   {email}")
                 y += 1
-            self.put(y, 4, f"Token:   {self.client.token[:22]}…", cp(C.DIM, curses.A_DIM))
-            y += 2
+            src = self.client.auth_source or (self.account_status or {}).get("auth_source") or "token"
+            self.put(y, 4, f"Sesja:   {src}", cp(C.DIM))
+            y += 1
+            exp = meta.get("expires_at")
+            if isinstance(exp, (int, float)):
+                exp_str = datetime.datetime.fromtimestamp(exp).strftime("%d-%m-%Y %H:%M")
+                self.put(y, 4, f"Ważna:   do {exp_str}", cp(C.DIM))
+                y += 1
+            y += 1
             if self.account_status:
                 valid = self.account_status.get("valid")
                 msg = (
@@ -1322,12 +1332,16 @@ class KoleoTUI:
             self.button(y, nx + 2, "Wyloguj", "do_logout", selected=(self.login_focus == 1))
             return
 
-        self.put(y, 4, "Zaloguj się kontem koleo.pl (token zapisuje się w ~/.koleo-cli-token.json)", cp(C.DIM))
+        self.put(y, 4, "Zaloguj się kontem koleo.pl (sesja współdzielona z MCP)", cp(C.DIM))
         y += 2
         for i, f in enumerate(self.login_fields):
-            self.draw_input(y, 4, 10, 38, f, self.login_focus == i, self.editing, "focus_login_field", i)
+            self.draw_input(y, 4, 17, 36, f, self.login_focus == i, self.editing, "focus_login_field", i)
             y += 2
-        self.button(y, 4, "Zaloguj", "do_login", selected=(self.login_focus == 2))
+        rem_lbl = f"[{'x' if self.login_remember else ' '}] Zapamiętaj logowanie (Keychain / auto-odświeżanie)"
+        self.put(y, 4, rem_lbl, cp(C.ROW_SEL if self.login_focus == 3 else C.NORMAL, curses.A_BOLD if self.login_focus == 3 else 0))
+        self.add_zone(y, 4, 4 + len(rem_lbl) - 1, "toggle_login_remember")
+        y += 2
+        self.button(y, 4, "Zaloguj", "do_login", selected=(self.login_focus == 4))
 
     # ── Screen: Help ───────────────────────────────────────────────────────
 
@@ -1866,22 +1880,37 @@ class KoleoTUI:
     def do_login(self) -> None:
         email = self.login_fields[0].value.strip()
         pw = self.login_fields[1].value
+        otp = self.login_fields[2].value.strip() or None
         if not email or not pw:
             self.set_status("Podaj email i hasło.", "warn")
             return
         self.editing = False
 
-        def _done(_res: Dict[str, Any]) -> None:
+        def _done(res: Dict[str, Any]) -> None:
             self.login_fields[1].value = ""
+            self.login_fields[2].value = ""
             self.account_status = None
             self.orders_loaded = False
             self.passengers_loaded = False
             self.discounts_loaded = False
             self.wallet_loaded = False
             self.login_focus = 0
-            self.set_status("Zalogowano pomyślnie!", "ok")
+            extra = " (zapamiętano)" if res.get("remembered_in_keychain") else ""
+            self.set_status(f"Zalogowano pomyślnie{extra}!", "ok")
 
-        self.run_bg("Loguję…", lambda: self.client.login(email, pw), _done)
+        def _err(exc: Exception) -> None:
+            msg = str(exc)
+            if "2FA" in msg or "otp" in msg.lower():
+                self.login_focus = 2
+                self.editing = True
+            self.set_status(msg, "err")
+
+        self.run_bg(
+            "Loguję…",
+            lambda: self.client.login(email, pw, otp_code=otp, remember=self.login_remember),
+            _done,
+            on_err=_err,
+        )
 
     def do_logout(self) -> None:
         self.client.logout()
@@ -2019,6 +2048,9 @@ class KoleoTUI:
             elif act == "focus_login_field":
                 self.login_focus = p
                 self.editing = True
+            elif act == "toggle_login_remember":
+                self.login_remember = not self.login_remember
+                self.login_focus = 3
             elif act == "do_login":
                 self.do_login()
             elif act == "do_logout":
@@ -2063,7 +2095,7 @@ class KoleoTUI:
             return self.search_fields[self.search_focus]
         if self.screen == "pay" and self.pay_focus == 0:
             return self.pay_blik_field
-        if self.screen == "account" and not self.client.token and 0 <= self.login_focus < 2:
+        if self.screen == "account" and not self.client.token and 0 <= self.login_focus < len(self.login_fields):
             return self.login_fields[self.login_focus]
         if self.screen == "passengers" and self.pass_adding and 0 <= self.pass_form_focus < len(self.pass_form):
             return self.pass_form[self.pass_form_focus]
@@ -2094,7 +2126,10 @@ class KoleoTUI:
                 elif self.screen == "pay":
                     self.pay_focus = 1
                 elif self.screen == "account":
-                    self.login_focus = min(2, self.login_focus + 1)
+                    if self.login_focus == 1:
+                        self.login_focus = 4  # jump from password straight to Zaloguj
+                    else:
+                        self.login_focus = min(4, self.login_focus + 1)
                 elif self.screen == "passengers" and self.pass_adding:
                     self.pass_form_focus = min(3, self.pass_form_focus + 1)
                 return
@@ -2428,12 +2463,16 @@ class KoleoTUI:
                         self.do_logout()
             else:
                 if key_int == curses.KEY_DOWN or is_tab:
-                    self.login_focus = (self.login_focus + 1) % 3
+                    self.login_focus = (self.login_focus + 1) % 5
                 elif key_int == curses.KEY_UP or is_btab:
-                    self.login_focus = (self.login_focus - 1) % 3
+                    self.login_focus = (self.login_focus - 1) % 5
+                elif key_str == " " and self.login_focus == 3:
+                    self.login_remember = not self.login_remember
                 elif is_enter:
-                    if self.login_focus < 2:
+                    if self.login_focus < 3:
                         self.editing = True
+                    elif self.login_focus == 3:
+                        self.login_remember = not self.login_remember
                     else:
                         self.do_login()
 
